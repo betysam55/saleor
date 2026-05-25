@@ -697,18 +697,27 @@ def deactivate_preorder_for_variant(product_variant: ProductVariant):
     ).select_related("order_line", "order_line__order")
 
     allocations_to_create = []
-    stocks_to_create = []
-    stocks_to_update = []
+    new_stocks_by_warehouse: Dict[int, Stock] = {}
+    existing_stock_quantities: Dict[int, Tuple[Stock, int]] = {}
     for preorder_allocation in preorder_allocations:
         stock = _get_stock_for_preorder_allocation(preorder_allocation, product_variant)
         if stock._state.adding:
-            stock.quantity_allocated += preorder_allocation.quantity
-            stocks_to_create.append(stock)
+            warehouse_id = stock.warehouse_id
+            if warehouse_id not in new_stocks_by_warehouse:
+                new_stocks_by_warehouse[warehouse_id] = stock
+            new_stocks_by_warehouse[
+                warehouse_id
+            ].quantity_allocated += preorder_allocation.quantity
+            stock = new_stocks_by_warehouse[warehouse_id]
         else:
-            stock.quantity_allocated = (
-                F("quantity_allocated") + preorder_allocation.quantity
+            stock_pk = stock.pk
+            if stock_pk not in existing_stock_quantities:
+                existing_stock_quantities[stock_pk] = (stock, 0)
+            existing_stock_quantities[stock_pk] = (
+                existing_stock_quantities[stock_pk][0],
+                existing_stock_quantities[stock_pk][1] + preorder_allocation.quantity,
             )
-            stocks_to_update.append(stock)
+            stock = existing_stock_quantities[stock_pk][0]
         allocations_to_create.append(
             Allocation(
                 order_line=preorder_allocation.order_line,
@@ -717,9 +726,13 @@ def deactivate_preorder_for_variant(product_variant: ProductVariant):
             )
         )
 
-    if stocks_to_create:
-        Stock.objects.bulk_create(stocks_to_create)
+    if new_stocks_by_warehouse:
+        Stock.objects.bulk_create(new_stocks_by_warehouse.values())
 
+    stocks_to_update = []
+    for stock, total_qty in existing_stock_quantities.values():
+        stock.quantity_allocated = F("quantity_allocated") + total_qty
+        stocks_to_update.append(stock)
     if stocks_to_update:
         Stock.objects.bulk_update(stocks_to_update, ["quantity_allocated"])
 
